@@ -2,7 +2,7 @@ import os,time,threading,requests
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[])
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v2")
 def loop():
     seen=None
     while True:
@@ -24,18 +24,24 @@ def loop():
             if seen!=rows[-1][0]:
                 seen=rows[-1][0]
                 if s["qty"] and (s["halted"] or price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
-                    s["cash"]+=s["qty"]*price*.999
-                    s["history"].append(dict(side="SELL",price=price,time=day))
+                    gross=s["qty"]*price
+                    fee=gross*.001
+                    pnl=gross-fee-10
+                    s["fees"]+=fee
+                    s["realized_pnl"]+=pnl
+                    s["cash"]+=gross-fee
+                    s["history"].append(dict(side="SELL",price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
                     s["qty"]=0; s["trades"]+=1
-                elif not s["halted"] and not s["qty"] and s["cash"]>=43 and ema(7)>ema(25)>ema(99):
+                elif not s["halted"] and not s["qty"] and s["cash"]>=10 and ema(7)>ema(25)>ema(99):
+                    s["fees"]+=.01
                     s["cash"]-=10; s["qty"]=9.99/price; s["entry"]=price
-                    s["history"].append(dict(side="BUY",price=price,time=day))
+                    s["history"].append(dict(side="BUY",price=price,time=datetime.now(timezone.utc).isoformat(),fee=.01))
             s["history"]=s["history"][-100:]
             s["error"]=None
         except Exception as e: s["error"]=str(e)
         time.sleep(60)
 @app.get("/")
-def status(): return jsonify(dict(s,equity=s["cash"]+s["qty"]*s["last"]))
+def status(): return jsonify(dict(s,equity=s["cash"]+s["qty"]*s["last"],pnl=s["cash"]+s["qty"]*s["last"]-43))
 if __name__=="__main__":
     threading.Thread(target=loop,daemon=True).start()
     app.run(host="0.0.0.0",port=int(os.getenv("PORT","10000")))
