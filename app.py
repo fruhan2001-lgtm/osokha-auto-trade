@@ -1,7 +1,8 @@
 import os,time,threading,requests
+from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[])
 def loop():
     seen=None
     while True:
@@ -15,13 +16,21 @@ def loop():
                 for x in p[1:]: v+=(x-v)*2/(n+1)
                 return v
             price=p[-1]; s["last"]=price
+            day=datetime.now(timezone.utc).date().isoformat()
+            equity=s["cash"]+s["qty"]*price
+            if s["day"]!=day:
+                s.update(day=day,day_start=equity,halted=False)
+            if equity<=s["day_start"]-0.50: s["halted"]=True
             if seen!=rows[-1][0]:
                 seen=rows[-1][0]
-                if s["qty"] and (price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
+                if s["qty"] and (s["halted"] or price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
                     s["cash"]+=s["qty"]*price*.999
+                    s["history"].append(dict(side="SELL",price=price,time=day))
                     s["qty"]=0; s["trades"]+=1
-                elif not s["qty"] and s["cash"]>=33 and ema(7)>ema(25)>ema(99):
+                elif not s["halted"] and not s["qty"] and s["cash"]>=43 and ema(7)>ema(25)>ema(99):
                     s["cash"]-=10; s["qty"]=9.99/price; s["entry"]=price
+                    s["history"].append(dict(side="BUY",price=price,time=day))
+            s["history"]=s["history"][-100:]
             s["error"]=None
         except Exception as e: s["error"]=str(e)
         time.sleep(60)
