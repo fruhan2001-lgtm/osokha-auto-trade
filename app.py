@@ -2,7 +2,7 @@ import os,time,threading,requests
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v4-multi",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v5-dual",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def loop():
     seen=None
     symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
@@ -12,11 +12,11 @@ def loop():
         s["last_check"]=datetime.now(timezone.utc).isoformat()
         try:
             candidates=[]
-            for symbol in ([s["symbol"]] if s["qty"] else symbols):
-                r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":"15m","limit":120},timeout=15)
+            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("5m","15m")]):
+                r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":interval,"limit":120},timeout=15)
                 r.raise_for_status()
                 data=r.json()[:-1]
-                if len(data)<99 or time.time()-data[-1][6]/1000>1800:
+                if len(data)<99 or not 0<=time.time()-data[-1][6]/1000<=({"5m":420,"15m":1020}[interval]):
                     raise ValueError("Stale or insufficient candles: "+symbol)
                 prices=[float(x[4]) for x in data]
                 def calc(n):
@@ -24,9 +24,11 @@ def loop():
                     for x in prices[1:]: v+=(x-v)*2/(n+1)
                     return v
                 a,b,d=calc(7),calc(25),calc(99)
-                candidates.append((a>b>d,(a-b)/b,symbol,data))
-            _,_,symbol,rows=max(candidates,key=lambda x:(x[0],x[1]))
+                candidates.append((a>b>d,(a-b)/b,symbol,interval,data))
+            _,_,symbol,interval,rows=max(candidates,key=lambda x:(x[0],x[1]))
             s["symbol"]=symbol
+            s["interval"]=interval
+            s["candle_closed_at"]=datetime.fromtimestamp(rows[-1][6]/1000,timezone.utc).isoformat()
             p=[float(x[4]) for x in rows]
             def ema(n):
                 v=p[0]
@@ -39,8 +41,8 @@ def loop():
             if s["day"]!=day:
                 s.update(day=day,day_start=equity,halted=False)
             if equity<=s["day_start"]-0.50: s["halted"]=True
-            if seen!=(symbol,rows[-1][0]):
-                seen=(symbol,rows[-1][0])
+            if seen!=(symbol,interval,rows[-1][0]):
+                seen=(symbol,interval,rows[-1][0])
                 if s["qty"] and (s["halted"] or price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
                     gross=s["qty"]*price
                     fee=gross*.001
@@ -48,7 +50,7 @@ def loop():
                     s["fees"]+=fee
                     s["realized_pnl"]+=pnl
                     s["cash"]+=gross-fee
-                    s["history"].append(dict(side="SELL",symbol=symbol,price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
+                    s["history"].append(dict(side="SELL",symbol=symbol,interval=interval,price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                 elif not s["halted"] and not s["qty"] and s["cash"]>=10 and ema(7)>ema(25)>ema(99):
                     s["buys"]+=1
@@ -58,7 +60,7 @@ def loop():
             s["history"]=s["history"][-100:]
             s["error"]=None
             s["last_success"]=datetime.now(timezone.utc).isoformat()
-            print(f'PAPER check={s["checks"]} symbol={symbol} price={price} signal={s["signal"]} buys={s["buys"]} sells={s["sells"]} cash={s["cash"]:.4f} fees={s["fees"]:.4f} realized={s["realized_pnl"]:.4f}',flush=True)
+            print(f'PAPER check={s["checks"]} symbol={symbol} interval={interval} price={price} signal={s["signal"]} buys={s["buys"]} sells={s["sells"]} cash={s["cash"]:.4f} fees={s["fees"]:.4f} realized={s["realized_pnl"]:.4f}',flush=True)
         except Exception as e:
             s["error"]=str(e)
             print(f"PAPER market error: {e}",flush=True)
