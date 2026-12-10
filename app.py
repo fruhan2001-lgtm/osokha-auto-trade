@@ -2,21 +2,22 @@ import os,time,threading,requests
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v5-dual",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v6-minute",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def loop():
     seen=None
     symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
     s["symbol"]="BTCUSDT"
     while True:
+        started=time.monotonic()
         s["checks"]+=1
         s["last_check"]=datetime.now(timezone.utc).isoformat()
         try:
             candidates=[]
-            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("5m","15m")]):
+            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("1m","5m","15m")]):
                 r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":interval,"limit":120},timeout=15)
                 r.raise_for_status()
                 data=r.json()[:-1]
-                if len(data)<99 or not 0<=time.time()-data[-1][6]/1000<=({"5m":420,"15m":1020}[interval]):
+                if len(data)<99 or not 0<=time.time()-data[-1][6]/1000<=({"1m":120,"5m":420,"15m":1020}[interval]):
                     raise ValueError("Stale or insufficient candles: "+symbol)
                 prices=[float(x[4]) for x in data]
                 def calc(n):
@@ -34,14 +35,16 @@ def loop():
                 v=p[0]
                 for x in p[1:]: v+=(x-v)*2/(n+1)
                 return v
-            price=p[-1]; s["last"]=price
+            quote=requests.get("https://data-api.binance.vision/api/v3/ticker/price",params={"symbol":symbol},timeout=8)
+            quote.raise_for_status()
+            price=float(quote.json()["price"]); s["last"]=price
             s["signal"]="BUY" if ema(7)>ema(25)>ema(99) else ("SELL" if ema(7)<ema(25) else "HOLD")
             day=datetime.now(timezone.utc).date().isoformat()
             equity=s["cash"]+s["qty"]*price
             if s["day"]!=day:
                 s.update(day=day,day_start=equity,halted=False)
             if equity<=s["day_start"]-0.50: s["halted"]=True
-            if seen!=(symbol,interval,rows[-1][0]):
+            if s["qty"] or seen!=(symbol,interval,rows[-1][0]):
                 seen=(symbol,interval,rows[-1][0])
                 if s["qty"] and (s["halted"] or price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
                     gross=s["qty"]*price
@@ -64,7 +67,7 @@ def loop():
         except Exception as e:
             s["error"]=str(e)
             print(f"PAPER market error: {e}",flush=True)
-        time.sleep(60)
+        time.sleep(max(1,60-(time.monotonic()-started)))
 @app.get("/")
 def status(): return jsonify(dict(s,equity=s["cash"]+s["qty"]*s["last"],pnl=s["cash"]+s["qty"]*s["last"]-43))
 if __name__=="__main__":
