@@ -1,13 +1,37 @@
-import os,time,threading,requests
+import os,time,threading,requests,copy,psycopg
+from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v7-fast-exit",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v8-postgres",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+def db():
+    return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
+def restore():
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS rosokha_paper_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
+        row=conn.execute("SELECT payload FROM rosokha_paper_state WHERE id=1").fetchone()
+        if row:
+            s.update(row[0])
+        else:
+            conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
+    s.update(mode="paper",version="paper-v8-postgres",storage="postgres")
+def save():
+    with db() as conn:
+        conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
 def loop():
-    seen=None
-    symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
-    s["symbol"]="BTCUSDT"
     while True:
+        try:
+            restore()
+            print("PAPER storage restored",flush=True)
+            break
+        except Exception:
+            s["error"]="Database unavailable; trading paused"
+            time.sleep(15)
+    seen=tuple(s.get("seen") or [])
+    symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
+    s.setdefault("symbol","BTCUSDT")
+    while True:
+        before=copy.deepcopy(s)
         started=time.monotonic()
         s["checks"]+=1
         s["last_check"]=datetime.now(timezone.utc).isoformat()
@@ -63,10 +87,14 @@ def loop():
             s["history"]=s["history"][-100:]
             s["error"]=None
             s["last_success"]=datetime.now(timezone.utc).isoformat()
+            s["seen"]=list(seen)
+            save()
             print(f'PAPER check={s["checks"]} symbol={symbol} interval={interval} price={price} signal={s["signal"]} buys={s["buys"]} sells={s["sells"]} cash={s["cash"]:.4f} fees={s["fees"]:.4f} realized={s["realized_pnl"]:.4f}',flush=True)
         except Exception as e:
-            s["error"]=str(e)
-            print(f"PAPER market error: {e}",flush=True)
+            s.clear(); s.update(before)
+            seen=tuple(s.get("seen") or [])
+            s["error"]="Market or storage error; cycle rolled back"
+            print("PAPER market or storage error: "+type(e).__name__,flush=True)
         time.sleep(max(1,60-(time.monotonic()-started)))
 @app.get("/")
 def status(): return jsonify(dict(s,equity=s["cash"]+s["qty"]*s["last"],pnl=s["cash"]+s["qty"]*s["last"]-43))
