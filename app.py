@@ -2,7 +2,7 @@ import os,time,threading,requests
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v6-minute",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v7-fast-exit",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def loop():
     seen=None
     symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
@@ -13,7 +13,7 @@ def loop():
         s["last_check"]=datetime.now(timezone.utc).isoformat()
         try:
             candidates=[]
-            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("1m","5m","15m")]):
+            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("1m",)]):
                 r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":interval,"limit":120},timeout=15)
                 r.raise_for_status()
                 data=r.json()[:-1]
@@ -46,7 +46,7 @@ def loop():
             if equity<=s["day_start"]-0.50: s["halted"]=True
             if s["qty"] or seen!=(symbol,interval,rows[-1][0]):
                 seen=(symbol,interval,rows[-1][0])
-                if s["qty"] and (s["halted"] or price<=s["entry"]*.98 or price>=s["entry"]*1.03 or ema(7)<ema(25)):
+                if s["qty"] and (s["halted"] or price<=s["entry"]*.995 or price>=s["entry"]*1.005 or ema(7)<ema(25)):
                     gross=s["qty"]*price
                     fee=gross*.001
                     pnl=gross-fee-10
