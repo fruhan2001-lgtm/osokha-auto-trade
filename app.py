@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v9-low-turnover",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v10-confirmed-trend",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v9-low-turnover",storage="postgres")
+    s.update(mode="paper",version="paper-v10-confirmed-trend",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -55,10 +55,17 @@ def loop():
             s["interval"]=interval
             s["candle_closed_at"]=datetime.fromtimestamp(rows[-1][6]/1000,timezone.utc).isoformat()
             p=[float(x[4]) for x in rows]
-            def ema(n):
-                v=p[0]
-                for x in p[1:]: v+=(x-v)*2/(n+1)
+            def ema(n, series=None):
+                series=p if series is None else series
+                v=series[0]
+                for x in series[1:]: v+=(x-v)*2/(n+1)
                 return v
+            fee_rate=.001
+            target=.012
+            estimated_net=(1-fee_rate)*(1+target)*(1-fee_rate)-1
+            trend_ok=(ema(7)>ema(25)>ema(99) and ema(25)>ema(25,p[:-3]) and ema(99)>ema(99,p[:-3]) and p[-1]>ema(25) and p[-2]>ema(25,p[:-1]))
+            s["entry_filter_ok"]=trend_ok and estimated_net>=.008
+            s["target_net_fraction"]=estimated_net
             quote=requests.get("https://data-api.binance.vision/api/v3/ticker/price",params={"symbol":symbol},timeout=8)
             quote.raise_for_status()
             price=float(quote.json()["price"]); s["last"]=price
@@ -70,7 +77,7 @@ def loop():
             if equity<=s["day_start"]-0.50: s["halted"]=True
             if s["qty"] or seen!=(symbol,interval,rows[-1][0]):
                 seen=(symbol,interval,rows[-1][0])
-                if s["qty"] and (s["halted"] or price<=s["entry"]*.995 or price>=s["entry"]*1.01 or ema(7)<ema(25)):
+                if s["qty"] and (s["halted"] or price<=s["entry"]*.995 or price>=s["entry"]*(1+target) or ema(7)<ema(25)):
                     gross=s["qty"]*price
                     fee=gross*.001
                     pnl=gross-fee-10
@@ -80,7 +87,7 @@ def loop():
                     s["history"].append(dict(side="SELL",symbol=symbol,interval=interval,price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                     s["last_exit_epoch"]=time.time()
-                elif not s["halted"] and not s["qty"] and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=1800 and ema(7)>ema(25)>ema(99) and (ema(7)-ema(25))/ema(25)>=.002:
+                elif not s["halted"] and not s["qty"] and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=3600 and s["entry_filter_ok"] and (ema(7)-ema(25))/ema(25)>=.003 and ema(25)<price<=ema(7)*1.003:
                     s["buys"]+=1
                     s["fees"]+=.01
                     s["cash"]-=10; s["qty"]=9.99/price; s["entry"]=price
