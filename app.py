@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v10-confirmed-trend",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v11-multi-timeframe",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v10-confirmed-trend",storage="postgres")
+    s.update(mode="paper",version="paper-v11-multi-timeframe",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -36,21 +36,33 @@ def loop():
         s["checks"]+=1
         s["last_check"]=datetime.now(timezone.utc).isoformat()
         try:
-            candidates=[]
-            for symbol,interval in ([(s["symbol"],s["interval"])] if s["qty"] else [(x,i) for x in symbols for i in ("15m",)]):
-                r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":interval,"limit":120},timeout=15)
+            def candles(symbol, interval):
+                r=requests.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol,"interval":interval,"limit":120},timeout=4)
                 r.raise_for_status()
                 data=r.json()[:-1]
-                if len(data)<99 or not 0<=time.time()-data[-1][6]/1000<=({"1m":120,"5m":420,"15m":1020}[interval]):
-                    raise ValueError("Stale or insufficient candles: "+symbol)
-                prices=[float(x[4]) for x in data]
-                def calc(n):
-                    v=prices[0]
-                    for x in prices[1:]: v+=(x-v)*2/(n+1)
-                    return v
-                a,b,d=calc(7),calc(25),calc(99)
-                candidates.append((a>b>d,(a-b)/b,symbol,interval,data))
-            _,_,symbol,interval,rows=max(candidates,key=lambda x:(x[0],x[1]))
+                if len(data)<99 or not 0<=time.time()-data[-1][6]/1000<={"5m":420,"15m":1020,"1h":3720}[interval]:
+                    raise ValueError("Stale candles: "+symbol)
+                return data
+            def avg(prices,n):
+                v=prices[0]
+                for x in prices[1:]: v+=(x-v)*2/(n+1)
+                return v
+            candidates=[]
+            for symbol in ([s["symbol"]] if s["qty"] else symbols):
+                rows=candles(symbol,"5m")
+                p5=[float(x[4]) for x in rows]
+                confirmed=False
+                if not s["qty"]:
+                    p15=[float(x[4]) for x in candles(symbol,"15m")]
+                    p60=[float(x[4]) for x in candles(symbol,"1h")]
+                    delta=[y-x for x,y in zip(p5[-15:-1],p5[-14:])]
+                    gain=sum(max(0,x) for x in delta)
+                    loss=sum(max(0,-x) for x in delta)
+                    rsi=100*gain/(gain+loss) if gain+loss else 50
+                    vol=[float(x[5]) for x in rows]
+                    confirmed=(avg(p60,25)>avg(p60,99) and avg(p60,25)>avg(p60[:-3],25) and avg(p15,7)>avg(p15,25)>avg(p15,99) and avg(p5,7)>avg(p5,25) and 50<=rsi<=68 and vol[-1]>=1.2*sum(vol[-21:-1])/20)
+                candidates.append((confirmed,(avg(p5,7)-avg(p5,25))/avg(p5,25),symbol,"5m",rows))
+            multi_ok,_,symbol,interval,rows=max(candidates,key=lambda x:(x[0],x[1]))
             s["symbol"]=symbol
             s["interval"]=interval
             s["candle_closed_at"]=datetime.fromtimestamp(rows[-1][6]/1000,timezone.utc).isoformat()
@@ -64,12 +76,12 @@ def loop():
             target=.012
             estimated_net=(1-fee_rate)*(1+target)*(1-fee_rate)-1
             trend_ok=(ema(7)>ema(25)>ema(99) and ema(25)>ema(25,p[:-3]) and ema(99)>ema(99,p[:-3]) and p[-1]>ema(25) and p[-2]>ema(25,p[:-1]))
-            s["entry_filter_ok"]=trend_ok and estimated_net>=.008
+            s["entry_filter_ok"]=multi_ok and trend_ok and estimated_net>=.008
             s["target_net_fraction"]=estimated_net
             quote=requests.get("https://data-api.binance.vision/api/v3/ticker/price",params={"symbol":symbol},timeout=8)
             quote.raise_for_status()
             price=float(quote.json()["price"]); s["last"]=price
-            s["signal"]="BUY" if ema(7)>ema(25)>ema(99) else ("SELL" if ema(7)<ema(25) else "HOLD")
+            s["signal"]="BUY" if s["entry_filter_ok"] else ("SELL" if ema(7)<ema(25) else "HOLD")
             day=datetime.now(timezone.utc).date().isoformat()
             equity=s["cash"]+s["qty"]*price
             if s["day"]!=day:
