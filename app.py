@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v14-risk-control",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v15-pullback",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v14-risk-control",storage="postgres")
+    s.update(mode="paper",version="paper-v15-pullback",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -48,23 +48,29 @@ def loop():
                 for x in prices[1:]: v+=(x-v)*2/(n+1)
                 return v
             candidates=[]
+            diagnostics={}
             for symbol in ([s["symbol"]] if s["qty"] else symbols):
                 rows=candles(symbol,"5m")
                 p5=[float(x[4]) for x in rows]
                 confirmed=False
                 if not s["qty"]:
                     p15=[float(x[4]) for x in candles(symbol,"15m")]
-                    p60=[float(x[4]) for x in candles(symbol,"1h")]
                     delta=[y-x for x,y in zip(p5[-15:-1],p5[-14:])]
                     gain=sum(max(0,x) for x in delta)
                     loss=sum(max(0,-x) for x in delta)
                     rsi=100*gain/(gain+loss) if gain+loss else 50
                     vol=[float(x[5]) for x in rows]
-                    confirmed=(p60[-1]>avg(p60,200) and avg(p60,50)>avg(p60,200) and avg(p60,50)>avg(p60[:-3],50) and avg(p15,7)>avg(p15,25)>avg(p15,99) and 50<=rsi<=72 and vol[-1]>=1.2*sum(vol[-21:-1])/20 and p5[-1]>max(float(x[2]) for x in rows[-21:-1]))
+                    trend=avg(p15,25)>avg(p15,99) and p15[-1]>avg(p15,25)
+                    fast=avg(p5,7)>avg(p5,25) and p5[-1]>avg(p5,25)
+                    breakout=p5[-1]>max(float(x[2]) for x in rows[-21:-1]) and vol[-1]>=sum(vol[-21:-1])/20
+                    pullback=min(float(x[3]) for x in rows[-4:])<=avg(p5,25)*1.002 and p5[-1]>p5[-2] and p5[-1]<=avg(p5,25)*1.008
+                    confirmed=trend and fast and 45<=rsi<=72 and (breakout or pullback)
+                    diagnostics[symbol]=dict(trend=trend,fast=fast,rsi=round(rsi,2),breakout=breakout,pullback=pullback,confirmed=confirmed)
 
                 candidates.append((confirmed,(avg(p5,7)-avg(p5,25))/avg(p5,25),symbol,"5m",rows))
             multi_ok,_,symbol,interval,rows=max(candidates,key=lambda x:(x[0],x[1]))
             s["symbol"]=symbol
+            s["filters"]=diagnostics
             s["interval"]=interval
             s["candle_closed_at"]=datetime.fromtimestamp(rows[-1][6]/1000,timezone.utc).isoformat()
             p=[float(x[4]) for x in rows]
@@ -82,7 +88,7 @@ def loop():
                 stop_fraction=s.get("position_stop",.005)
                 target=s.get("position_target",.012)
             estimated_net=(1-fee_rate)*(1+target)*(1-fee_rate)-1
-            trend_ok=(ema(7)>ema(25)>ema(99) and ema(25)>ema(25,p[:-3]) and ema(99)>ema(99,p[:-3]) and p[-1]>ema(25) and p[-2]>ema(25,p[:-1]))
+            trend_ok=(ema(7)>ema(25) and p[-1]>ema(25))
             s["entry_filter_ok"]=multi_ok and trend_ok and estimated_net>=.008
             s["target_net_fraction"]=estimated_net
             quote=requests.get("https://data-api.binance.vision/api/v3/ticker/price",params={"symbol":symbol},timeout=8)
@@ -101,8 +107,7 @@ def loop():
             if s["qty"]:
                 s["peak_price"]=max(s.get("peak_price",s["entry"]),price)
             trailing_exit=bool(s["qty"] and s.get("peak_price",0)>=s["entry"]*1.008 and price<=max(s["entry"]*1.003,s["peak_price"]*(1-stop_fraction)))
-            if s["qty"] or seen!=(symbol,interval,rows[-1][0]):
-                seen=(symbol,interval,rows[-1][0])
+            if True:
                 if s["qty"] and (s["halted"] or trailing_exit or price<=s["entry"]*(1-stop_fraction) or price>=s["entry"]*(1+target) or ema(7)<ema(25)):
                     gross=s["qty"]*price
                     fee=gross*.001
@@ -113,7 +118,8 @@ def loop():
                     s["history"].append(dict(side="SELL",symbol=symbol,interval=interval,price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                     s["last_exit_epoch"]=time.time()
-                elif not s["halted"] and not s["qty"] and s["entries_today"]<3 and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=3600 and s["entry_filter_ok"] and (ema(7)-ema(25))/ema(25)>=.003 and p[-1]*.998<=price<=p[-1]*1.003:
+                elif not s["halted"] and not s["qty"] and s["entries_today"]<3 and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=3600 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.997<=price<=p[-1]*1.004:
+                    seen=(symbol,interval,rows[-1][0])
                     s["buys"]+=1
                     s["entries_today"]+=1
                     s["peak_price"]=price
@@ -126,6 +132,7 @@ def loop():
             s["last_success"]=datetime.now(timezone.utc).isoformat()
             s["seen"]=list(seen)
             save()
+            print("PAPER filters="+str(diagnostics),flush=True)
             print(f'PAPER check={s["checks"]} symbol={symbol} interval={interval} price={price} signal={s["signal"]} buys={s["buys"]} sells={s["sells"]} cash={s["cash"]:.4f} fees={s["fees"]:.4f} realized={s["realized_pnl"]:.4f}',flush=True)
         except Exception as e:
             s.clear(); s.update(before)
