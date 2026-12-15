@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v15-pullback",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v16-trend",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v15-pullback",storage="postgres")
+    s.update(mode="paper",version="paper-v16-trend",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -64,8 +64,9 @@ def loop():
                     fast=avg(p5,7)>avg(p5,25) and p5[-1]>avg(p5,25)
                     breakout=p5[-1]>max(float(x[2]) for x in rows[-21:-1]) and vol[-1]>=sum(vol[-21:-1])/20
                     pullback=min(float(x[3]) for x in rows[-4:])<=avg(p5,25)*1.002 and p5[-1]>p5[-2] and p5[-1]<=avg(p5,25)*1.008
-                    confirmed=trend and fast and 45<=rsi<=72 and (breakout or pullback)
-                    diagnostics[symbol]=dict(trend=trend,fast=fast,rsi=round(rsi,2),breakout=breakout,pullback=pullback,confirmed=confirmed)
+                    momentum=p5[-1]>p5[-2] and p5[-2]>=p5[-3]
+                    confirmed=trend and fast and 40<=rsi<=75 and (breakout or pullback or momentum)
+                    diagnostics[symbol]=dict(trend=trend,fast=fast,rsi=round(rsi,2),breakout=breakout,pullback=pullback,momentum=momentum,confirmed=confirmed)
 
                 candidates.append((confirmed,(avg(p5,7)-avg(p5,25))/avg(p5,25),symbol,"5m",rows))
             multi_ok,_,symbol,interval,rows=max(candidates,key=lambda x:(x[0],x[1]))
@@ -118,7 +119,7 @@ def loop():
                     s["history"].append(dict(side="SELL",symbol=symbol,interval=interval,price=price,time=datetime.now(timezone.utc).isoformat(),fee=fee,pnl=pnl))
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                     s["last_exit_epoch"]=time.time()
-                elif not s["halted"] and not s["qty"] and s["entries_today"]<3 and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=3600 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.997<=price<=p[-1]*1.004:
+                elif not s["halted"] and not s["qty"] and s["entries_today"]<3 and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=900 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.995<=price<=p[-1]*1.004:
                     seen=(symbol,interval,rows[-1][0])
                     s["buys"]+=1
                     s["entries_today"]+=1
