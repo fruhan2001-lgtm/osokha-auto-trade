@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v18-net-target",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v19-no-entry-cap",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v18-net-target",storage="postgres")
+    s.update(mode="paper",version="paper-v19-no-entry-cap",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -121,7 +121,7 @@ def loop():
                     s["signal"]="SELL"
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                     s["last_exit_epoch"]=time.time()
-                elif not s["halted"] and not s["qty"] and s["entries_today"]<3 and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=900 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.995<=price<=p[-1]*1.004:
+                elif not s["halted"] and not s["qty"] and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=900 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.995<=price<=p[-1]*1.004:
                     seen=(symbol,interval,rows[-1][0])
                     s["signal"]="BUY"
                     s["buys"]+=1
