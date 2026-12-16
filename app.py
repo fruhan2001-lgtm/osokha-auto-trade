@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v17-recovery",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v18-net-target",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v17-recovery",storage="postgres")
+    s.update(mode="paper",version="paper-v18-net-target",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -85,13 +85,13 @@ def loop():
             tr=[max(float(y[2])-float(y[3]),abs(float(y[2])-float(x[4])),abs(float(y[3])-float(x[4]))) for x,y in zip(rows[-15:-1],rows[-14:])]
             atr=sum(tr)/len(tr)
             stop_fraction=max(.005,min(.02,1.5*atr/p[-1]))
-            target=max(.012,2*stop_fraction)
+            target=1.005/(1-fee_rate)**2-1
             if s["qty"]:
                 stop_fraction=s.get("position_stop",.005)
-                target=s.get("position_target",.012)
+                target=1.005/(1-fee_rate)**2-1
             estimated_net=(1-fee_rate)*(1+target)*(1-fee_rate)-1
             trend_ok=(ema(7)>ema(25) and p[-1]>ema(25))
-            s["entry_filter_ok"]=multi_ok and trend_ok and estimated_net>=.008
+            s["entry_filter_ok"]=multi_ok and trend_ok and estimated_net>=.005-1e-10
             s["target_net_fraction"]=estimated_net
             quote=requests.get("https://data-api.binance.vision/api/v3/ticker/price",params={"symbol":symbol},timeout=8)
             quote.raise_for_status()
