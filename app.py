@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 from datetime import datetime,timezone
 from flask import Flask,jsonify
 app=Flask(__name__)
-s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v19-no-entry-cap",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
+s=dict(mode="paper",cash=43.0,qty=0.0,entry=0.0,last=0.0,trades=0,error=None,day=None,day_start=43.0,halted=False,history=[],fees=0.0,realized_pnl=0.0,version="paper-v20-entry-diagnostics",checks=0,last_check=None,last_success=None,signal=None,buys=0,sells=0)
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=8)
 def restore():
@@ -14,7 +14,7 @@ def restore():
             s.update(row[0])
         else:
             conn.execute("INSERT INTO rosokha_paper_state VALUES (1,%s)",(Jsonb(s),))
-    s.update(mode="paper",version="paper-v19-no-entry-cap",storage="postgres")
+    s.update(mode="paper",version="paper-v20-entry-diagnostics",storage="postgres")
 def save():
     with db() as conn:
         conn.execute("UPDATE rosokha_paper_state SET payload=%s WHERE id=1",(Jsonb(s),))
@@ -109,6 +109,15 @@ def loop():
             if s["qty"]:
                 s["peak_price"]=max(s.get("peak_price",s["entry"]),price)
             trailing_exit=bool(s["qty"] and s.get("peak_price",0)>=s["entry"]*1.008 and price<=max(s["entry"]*1.003,s["peak_price"]*(1-stop_fraction)))
+            blockers=[]
+            if s["halted"]: blockers.append("risk_guard")
+            if s["qty"]: blockers.append("position_open")
+            if s["cash"]<10: blockers.append("insufficient_cash")
+            if not s["entry_filter_ok"]: blockers.append("entry_filter")
+            if seen==(symbol,interval,rows[-1][0]): blockers.append("same_candle")
+            if not p[-1]*.995<=price<=p[-1]*1.004: blockers.append("price_outside_entry_range")
+            s["entry_blockers"]=blockers
+            s["signal"]="WAIT" if s["entry_filter_ok"] else "HOLD"
             if True:
                 if s["qty"] and (s["halted"] or trailing_exit or price<=s["entry"]*(1-stop_fraction) or price>=s["entry"]*(1+target) or ema(7)<ema(25)):
                     gross=s["qty"]*price
@@ -121,7 +130,7 @@ def loop():
                     s["signal"]="SELL"
                     s["qty"]=0; s["trades"]+=1; s["sells"]+=1
                     s["last_exit_epoch"]=time.time()
-                elif not s["halted"] and not s["qty"] and s["cash"]>=10 and time.time()-s.get("last_exit_epoch",0)>=900 and s["entry_filter_ok"] and seen!=(symbol,interval,rows[-1][0]) and p[-1]*.995<=price<=p[-1]*1.004:
+                elif not blockers:
                     seen=(symbol,interval,rows[-1][0])
                     s["signal"]="BUY"
                     s["buys"]+=1
@@ -136,7 +145,7 @@ def loop():
             s["last_success"]=datetime.now(timezone.utc).isoformat()
             s["seen"]=list(seen)
             save()
-            print("PAPER filters="+str(diagnostics),flush=True)
+            print("PAPER filters="+str(diagnostics)+" entry_blockers="+str(blockers),flush=True)
             print(f'PAPER check={s["checks"]} symbol={symbol} interval={interval} price={price} signal={s["signal"]} buys={s["buys"]} sells={s["sells"]} cash={s["cash"]:.4f} fees={s["fees"]:.4f} realized={s["realized_pnl"]:.4f}',flush=True)
         except Exception as e:
             s.clear(); s.update(before)
