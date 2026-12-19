@@ -42,8 +42,8 @@ jobs:
                   j=bisect.bisect_right(times,t)
                   if j<239: continue
                   q=[r[4] for r in trendrows[j-239:j]]
-                  e7,e25=ema(p,7),ema(p,25)
-                  trend=ema(q,25)>ema(q,99) and q[-1]>ema(q,25)
+                  e7,e25=ema(p,9 if candidate else 7),ema(p,21 if candidate else 25)
+                  trend=ema(q,50 if candidate else 25)>ema(q,200 if candidate else 99) and q[-1]>ema(q,50 if candidate else 25)
                   fast=e7>e25 and p[-1]>e25
                   d=[b-a for a,b in zip(p[-15:-1],p[-14:])]
                   g=sum(max(0,x) for x in d); l=sum(max(0,-x) for x in d); rsi=100*g/(g+l) if g+l else 50
@@ -97,8 +97,9 @@ jobs:
                   peak=max(peak,eq); dd=max(dd,peak-eq)
               if pos:
                   s=pos["s"]; last=max(r for r in maps[s] if r<end); sell(maps[s][last][4])
+              dd=max(dd,peak-cash)
               return dict(net=round(cash-43,4),trades=trades,wins=wins,fees=round(fees,4),max_drawdown=round(dd,4))
-          today=dt.datetime.now(dt.timezone.utc).date().replace(day=1)
+          today=dt.date(2026,12,1)
           months=[]
           for _ in range(4):
               today=(today-dt.timedelta(days=1)).replace(day=1); months.append(today)
