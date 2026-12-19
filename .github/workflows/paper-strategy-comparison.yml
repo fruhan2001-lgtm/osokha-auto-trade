@@ -1,0 +1,117 @@
+name: Paper strategy comparison
+on:
+  push:
+    branches: [paper-strategy-evaluation-20261219]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Compare baseline and candidate on closed historical bars
+        run: |
+          python3 - <<'PY'
+          import csv, io, zipfile, urllib.request, datetime as dt, math, bisect
+          from collections import defaultdict
+          SYMS = ["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]
+          FEE=.001
+          SLIP=.0005
+          def fetch(sym, month):
+              u=f"https://data.binance.vision/data/spot/monthly/klines/{sym}/5m/{sym}-5m-{month}.zip"
+              with urllib.request.urlopen(u,timeout=60) as f: z=zipfile.ZipFile(io.BytesIO(f.read()))
+              with z.open(z.namelist()[0]) as f:
+                  out=[]
+                  for r in csv.reader(io.TextIOWrapper(f)):
+                      if not r[0].isdigit(): continue
+                      t=int(r[0]); t=t//1000 if t>10**14 else t
+                      out.append((t//1000,*map(float,r[1:6])))
+                  return out
+          def aggregate(rows, sec):
+              buckets=defaultdict(list)
+              for r in rows: buckets[r[0]//sec*sec].append(r)
+              return [(t,rs[0][1],max(r[2] for r in rs),min(r[3] for r in rs),rs[-1][4],sum(r[5] for r in rs)) for t,rs in sorted(buckets.items()) if len(rs)==sec//300]
+          def ema(p,n):
+              v=p[0]
+              for x in p[1:]: v+=(x-v)*2/(n+1)
+              return v
+          def features(rows,trendrows,sec,tsec,candidate):
+              out={}; times=[r[0]+tsec for r in trendrows]
+              for i in range(239,len(rows)):
+                  w=rows[i-238:i+1]; p=[r[4] for r in w]; t=rows[i][0]+sec
+                  j=bisect.bisect_right(times,t)
+                  if j<239: continue
+                  q=[r[4] for r in trendrows[j-239:j]]
+                  e7,e25=ema(p,7),ema(p,25)
+                  trend=ema(q,25)>ema(q,99) and q[-1]>ema(q,25)
+                  fast=e7>e25 and p[-1]>e25
+                  d=[b-a for a,b in zip(p[-15:-1],p[-14:])]
+                  g=sum(max(0,x) for x in d); l=sum(max(0,-x) for x in d); rsi=100*g/(g+l) if g+l else 50
+                  breakout=p[-1]>max(r[2] for r in w[-21:-1]) and w[-1][5]>=sum(r[5] for r in w[-21:-1])/20
+                  pullback=min(r[3] for r in w[-4:])<=e25*1.002 and p[-1]>p[-2] and p[-1]<=e25*1.008
+                  momentum=p[-1]>p[-2]>=p[-3]
+                  recovery=fast and 50<=rsi<=70 and p[-1]>e7 and p[-1]>p[-2] and p[-1]>p[-4]
+                  ok=(trend and fast and 45<=rsi<=70 and (breakout or pullback)) if candidate else ((trend and fast and 40<=rsi<=75 and (breakout or pullback or momentum)) or recovery)
+                  tr=[max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])) for a,b in zip(w[-15:-1],w[-14:])]
+                  stop=max(.005,min(.02,1.5*sum(tr)/len(tr)/p[-1]))
+                  out[t]=(ok and fast,(e7-e25)/e25,stop,e7<e25,p[-1])
+              return out
+          def simulate(data,features_by_sym,start,end,candidate):
+              cash=43.; pos=None; fees=0.; trades=0; wins=0; peak=43.; dd=0.; day=None; daystart=43.; halted=False
+              target=(1+(.01 if candidate else .005))/((1-FEE)**2*(1-SLIP))-1
+              maps={s:{r[0]:r for r in data[s]} for s in SYMS}
+              def sell(price):
+                  nonlocal cash,pos,fees,trades,wins
+                  gross=pos["qty"]*price*(1-SLIP); fee=gross*FEE
+                  cash+=gross-fee; fees+=fee; trades+=1; wins+=gross-fee>10; pos=None
+              for t in range(start,end,300):
+                  if any(t not in maps[s] for s in SYMS): continue
+                  d=t//86400
+                  mark=cash+(pos["qty"]*maps[pos["s"]][t][1] if pos else 0)
+                  if d!=day: day=d; daystart=mark; halted=False
+                  if mark<=42.5 or mark<=daystart-.30: halted=True
+                  had_pos=pos is not None
+                  if pos:
+                      s=pos["s"]; _,o,h,l,c,v=maps[s][t]; f=features_by_sym[s].get(t)
+                      stop=pos["entry"]*(1-pos["stop"]); take=pos["entry"]*(1+target)
+                      if pos["peak"]>=pos["entry"]*1.008 and not candidate: stop=max(stop,pos["entry"]*1.003,pos["peak"]*(1-pos["stop"]))
+                      if halted or (f and f[3]): sell(o)
+                      elif o<=stop: sell(o)
+                      elif o>=take: sell(o)
+                      elif l<=stop: sell(stop)
+                      elif h>=take: sell(take)
+                      else: pos["peak"]=max(pos["peak"],h)
+                  if not had_pos and not halted and cash>=10:
+                      options=[]
+                      for s in SYMS:
+                          f=features_by_sym[s].get(t); o=maps[s][t][1]
+                          if f and f[0] and f[4]*.995<=o<=f[4]*1.004: options.append((f[1],s,f,o))
+                      if options:
+                          _,s,f,o=max(options); entry=o*(1+SLIP); cash-=10; fees+=10*FEE
+                          pos=dict(s=s,entry=entry,qty=10*(1-FEE)/entry,stop=f[2],peak=entry)
+                          _,_,h,l,c,v=maps[s][t]
+                          if l<=entry*(1-f[2]): sell(entry*(1-f[2]))
+                          elif h>=entry*(1+target): sell(entry*(1+target))
+                          else: pos["peak"]=max(entry,h)
+                  eq=cash+(pos["qty"]*maps[pos["s"]][t][4]*(1-SLIP)*(1-FEE) if pos else 0)
+                  peak=max(peak,eq); dd=max(dd,peak-eq)
+              if pos:
+                  s=pos["s"]; last=max(r for r in maps[s] if r<end); sell(maps[s][last][4])
+              return dict(net=round(cash-43,4),trades=trades,wins=wins,fees=round(fees,4),max_drawdown=round(dd,4))
+          today=dt.datetime.now(dt.timezone.utc).date().replace(day=1)
+          months=[]
+          for _ in range(4):
+              today=(today-dt.timedelta(days=1)).replace(day=1); months.append(today)
+          months.reverse()
+          data={s:sorted(r for m in months for r in fetch(s,m.strftime("%Y-%m"))) for s in SYMS}
+          assert all(len(data[s])>25000 for s in SYMS), "insufficient history"
+          bounds=[int(dt.datetime(m.year,m.month,1,tzinfo=dt.timezone.utc).timestamp()) for m in months]
+          end=min(data[s][-1][0]+300 for s in SYMS)
+          print("Months",months,"fee",FEE,"slippage per side",SLIP,flush=True)
+          for candidate in (False,True):
+              sec=900 if candidate else 300; tsec=3600 if candidate else 900
+              fs={s:features(aggregate(data[s],sec),aggregate(data[s],tsec),sec,tsec,candidate) for s in SYMS}
+              for label,a,b in [("development",bounds[1],bounds[3]),("holdout",bounds[3],end)]:
+                  print("candidate" if candidate else "baseline",label,simulate(data,fs,a,b,candidate),flush=True)
+          print("Approximate bar-based simulation, not live-equivalent; no parameter optimization.",flush=True)
+          PY
