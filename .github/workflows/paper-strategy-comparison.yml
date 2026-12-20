@@ -51,7 +51,7 @@ jobs:
                   pullback=min(r[3] for r in w[-4:])<=e25*1.002 and p[-1]>p[-2] and p[-1]<=e25*1.008
                   momentum=p[-1]>p[-2]>=p[-3]
                   recovery=fast and 50<=rsi<=70 and p[-1]>e7 and p[-1]>p[-2] and p[-1]>p[-4]
-                  ok=(trend and fast and 45<=rsi<=70 and (breakout or pullback)) if candidate else ((trend and fast and 40<=rsi<=75 and (breakout or pullback or momentum)) or recovery)
+                  ok=(trend and fast) if candidate else ((trend and fast and 40<=rsi<=75 and (breakout or pullback or momentum)) or recovery)
                   tr=[max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])) for a,b in zip(w[-15:-1],w[-14:])]
                   stop=max(.005,min(.02,1.5*sum(tr)/len(tr)/p[-1]))
                   out[t]=(ok and fast,(e7-e25)/e25,stop,e7<e25,p[-1])
@@ -114,5 +114,5 @@ jobs:
               fs={s:features(aggregate(data[s],sec),aggregate(data[s],tsec),sec,tsec,candidate) for s in SYMS}
               for label,a,b in [("development",bounds[1],bounds[3]),("holdout",bounds[3],end)]:
                   print("candidate" if candidate else "baseline",label,simulate(data,fs,a,b,candidate),flush=True)
-          print("Approximate bar-based simulation, not live-equivalent; no parameter optimization.",flush=True)
+          print("Approximate bar-based simulation, not live-equivalent; no parameter optimization. Target measured from executed entry; entry slippage included in quantity, exit slippage in target.",flush=True)
           PY
